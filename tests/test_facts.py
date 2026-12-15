@@ -413,6 +413,151 @@ def dry_writes_nothing() -> list[str]:
     return problems
 
 
+def batch_append_mixed_shapes() -> list[str]:
+    problems = []
+    from render import yaml
+
+    with tempfile.TemporaryDirectory() as tmp:
+        spec = copy_fixture(tmp)
+        facts_file = spec / "_facts.yml"
+        before_text = facts_file.read_text(encoding="utf-8")
+        before_comments = [l for l in before_text.splitlines() if "#" in l]
+
+        out = run_facts(
+            spec,
+            "AC1", "AC2", "AC3", "AC4",
+            "--date", "2026-10-26",
+            "--round", "R11",
+            "--outcome", "passed",
+            "--env", "suite 22/22",
+            "--note", "batch closeout",
+            "--status", "executed",
+        )
+        if out.returncode != 0:
+            return [f"batch_append_mixed_shapes: expected exit 0, got {out.returncode}\n{out.stderr}"]
+
+        after_text = facts_file.read_text(encoding="utf-8")
+        if "status: executed # trailing comment after status" not in after_text:
+            problems.append("batch_append_mixed_shapes: trailing comment after status on AC4 was not preserved")
+        for c in before_comments:
+            comment_part = "#" + c.split("#", 1)[1]
+            if comment_part not in after_text:
+                problems.append(f"batch_append_mixed_shapes: lost comment {comment_part!r}")
+
+        loaded = yaml.safe_load(after_text)
+        by_id = {e["id"]: e for e in loaded.get("acceptance", []) if isinstance(e, dict) and "id" in e}
+        expected_counts = {"AC1": 2, "AC2": 1, "AC3": 2, "AC4": 1}
+        for aid, exp_n in expected_counts.items():
+            ac = by_id.get(aid)
+            if not ac:
+                problems.append(f"batch_append_mixed_shapes: {aid} missing")
+                continue
+            if len(ac.get("attempts", [])) != exp_n:
+                problems.append(f"batch_append_mixed_shapes: {aid} expected {exp_n} attempts, got {len(ac.get('attempts', []))}")
+            if ac.get("status") != "executed":
+                problems.append(f"batch_append_mixed_shapes: {aid} expected status executed, got {ac.get('status')!r}")
+            if ac.get("verified_on") != datetime.date(2026, 10, 26):
+                problems.append(f"batch_append_mixed_shapes: {aid} expected verified_on 2026-10-26, got {ac.get('verified_on')!r}")
+
+        m = re.search(r"^\*\*Edits:\*\* `_facts\.yml` \((\d+) lines, blob ([0-9a-f]{7})", out.stdout, re.M)
+        if not m:
+            problems.append(f"batch_append_mixed_shapes: missing valid **Edits:** line:\n{out.stdout}")
+        else:
+            from audit import git_blob
+            data = facts_file.read_bytes()
+            if int(m.group(1)) != data.count(b"\n") or m.group(2) != git_blob(data)[:7]:
+                problems.append(f"batch_append_mixed_shapes: Edits stamp mismatch: {m.group(0)}")
+
+        findings = run_audit(spec)
+        for aid in expected_counts:
+            c26 = check_26_findings_for(findings, aid)
+            if c26:
+                problems.append(f"batch_append_mixed_shapes: unexpected check-26 finding for {aid}: {c26}")
+
+    return problems
+
+
+def batch_idempotent_and_partial() -> list[str]:
+    problems = []
+    from render import yaml
+
+    with tempfile.TemporaryDirectory() as tmp:
+        spec = copy_fixture(tmp)
+        facts_file = spec / "_facts.yml"
+
+        # 1. Record AC1 without --status
+        out1 = run_facts(spec, "AC1", "--date", "2026-10-26", "--outcome", "passed", "--note", "run1")
+        if out1.returncode != 0:
+            return [f"batch_idempotent: step 1 failed: {out1.stderr}"]
+
+        # 2. Batch AC1 AC2 with same attempt (no --status): AC1 already recorded, AC2 added
+        out2 = run_facts(spec, "AC1", "AC2", "--date", "2026-10-26", "--outcome", "passed", "--note", "run1")
+        if out2.returncode != 0:
+            return [f"batch_idempotent: step 2 failed: {out2.stderr}"]
+        if "already recorded: acceptance[AC1].attempts[1]" not in out2.stdout:
+            problems.append(f"batch_idempotent: expected already recorded for AC1:\n{out2.stdout}")
+
+        bytes_after_2 = facts_file.read_bytes()
+        # 3. Exact rerun of AC1 AC2 is a pure no-op
+        out3 = run_facts(spec, "AC1", "AC2", "--date", "2026-10-26", "--outcome", "passed", "--note", "run1")
+        if out3.returncode != 0:
+            problems.append(f"batch_idempotent: step 3 failed: {out3.stderr}")
+        if facts_file.read_bytes() != bytes_after_2:
+            problems.append("batch_idempotent: step 3 modified file on identical rerun")
+        if "already recorded: acceptance[AC1].attempts[1]" not in out3.stdout or "already recorded: acceptance[AC2].attempts[0]" not in out3.stdout:
+            problems.append(f"batch_idempotent: step 3 missing already recorded lines:\n{out3.stdout}")
+
+        # 4. Re-running with --status executed updates status without duplicating attempt
+        out4 = run_facts(spec, "AC1", "AC2", "--date", "2026-10-26", "--outcome", "passed", "--note", "run1", "--status", "executed")
+        if out4.returncode != 0:
+            problems.append(f"batch_idempotent: step 4 failed: {out4.stderr}")
+        loaded = yaml.safe_load(facts_file.read_text(encoding="utf-8"))
+        by_id = {e["id"]: e for e in loaded.get("acceptance", []) if isinstance(e, dict) and "id" in e}
+        if len(by_id["AC1"]["attempts"]) != 2 or len(by_id["AC2"]["attempts"]) != 1:
+            problems.append(f"batch_idempotent: step 4 duplicated attempts: AC1={len(by_id['AC1']['attempts'])}, AC2={len(by_id['AC2']['attempts'])}")
+        if by_id["AC1"].get("status") != "executed" or by_id["AC2"].get("status") != "executed":
+            problems.append("batch_idempotent: step 4 did not update status to executed")
+
+    return problems
+
+
+def batch_atomic_refusal() -> list[str]:
+    problems = []
+    cases = [
+        ("duplicate ids", ["AC1", "AC1", "--date", "2026-10-26", "--outcome", "passed"], "duplicate criterion"),
+        ("second id unknown", ["AC1", "NOPE", "--date", "2026-10-26", "--outcome", "passed"], "no criterion with id"),
+        ("second id plain string", ["AC1", "AC5", "--date", "2026-10-26", "--outcome", "passed"], "plain string"),
+        ("one id date out of order", ["AC2", "AC1", "--date", "2026-01-01", "--outcome", "passed"], "older than last attempt"),
+    ]
+    for name, extra_args, err_frag in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = copy_fixture(tmp)
+            before_bytes = (spec / "_facts.yml").read_bytes()
+            out = run_facts(spec, *extra_args)
+            if out.returncode != 2:
+                problems.append(f"batch_atomic_refusal ({name}): expected exit 2, got {out.returncode}\n{out.stderr}")
+            if err_frag not in out.stderr:
+                problems.append(f"batch_atomic_refusal ({name}): expected {err_frag!r} in stderr, got:\n{out.stderr}")
+            if (spec / "_facts.yml").read_bytes() != before_bytes:
+                problems.append(f"batch_atomic_refusal ({name}): file modified despite refusal")
+    return problems
+
+
+def batch_dry_writes_nothing() -> list[str]:
+    problems = []
+    with tempfile.TemporaryDirectory() as tmp:
+        spec = copy_fixture(tmp)
+        before_bytes = (spec / "_facts.yml").read_bytes()
+        out = run_facts(spec, "AC1", "AC2", "AC4", "--date", "2026-10-26", "--outcome", "passed", "--status", "executed", "--dry")
+        if out.returncode != 0:
+            return [f"batch_dry_writes_nothing: expected exit 0, got {out.returncode}\n{out.stderr}"]
+        if "--- a/_facts.yml" not in out.stdout or "DRY RUN" not in out.stdout:
+            problems.append(f"batch_dry_writes_nothing: missing diff or DRY RUN:\n{out.stdout}")
+        if (spec / "_facts.yml").read_bytes() != before_bytes:
+            problems.append("batch_dry_writes_nothing: file modified during --dry")
+    return problems
+
+
 def main() -> int:
     verbose = "-v" in sys.argv[1:]
     failures: list[str] = []
@@ -424,6 +569,10 @@ def main() -> int:
         ("refusals", refusals),
         ("status_flag", status_flag),
         ("dry_writes_nothing", dry_writes_nothing),
+        ("batch_append_mixed_shapes", batch_append_mixed_shapes),
+        ("batch_idempotent_and_partial", batch_idempotent_and_partial),
+        ("batch_atomic_refusal", batch_atomic_refusal),
+        ("batch_dry_writes_nothing", batch_dry_writes_nothing),
     )
 
     passed_count = 0

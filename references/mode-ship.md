@@ -34,7 +34,26 @@ tracking:
   shipped_on: 2026-10-09                  # when it was published
   release_url: https://…/releases/v1.4.1  # where — check 28 reads shipped_in; the
                                           # other two are for sync, view and the reader
+  rc_deltas:                              # optional: post-RC field tweaks (commit/pr, date, what, because)
+    - { commit: '3f2a1c9', date: 2026-10-09, what: 'toast duration 6s', because: 'owner rc feedback' }
 ```
+
+## Lightweight post-RC closeout (without weakening G1)
+
+During rapid `rc1`–`rcN` burn-down, small owner adjustments (e.g. a flag toggle or a toast duration) do not require rewriting docs `02`/`02e`/`03` line by line before shipping. `ship.py` gates on `CONTRADICTION`s (G1, open defects without `outcome:`/`owned_by:`, unverified `written` ACs) — never on prose `DRIFT`:
+
+1. Record each post-RC tweak in `tracking.rc_deltas[]` with `{ commit|pr, date, what, because }` (checked by check 28, exempt from check 45). This preserves commit-level traceability without weakening G1: any `root_cause` / `contributing` defect still `basis: asserted` must still be measured, dead, or carry a live `accepted:` block with `until:`.
+2. Close every AC validated by the regression/smoke suite in a single atomic call:
+   ```
+   python3 scripts/facts.py add-attempt docs/features/<slug>/ AC1 AC2 AC3 ... \
+           --date YYYY-MM-DD --outcome passed --status executed \
+           --env "regression suite 22/22" --note "commit 3f2a1c9"
+   ```
+3. Run `ship.py` to flip to `shipped`, then run the release preflight before merging, tagging, or exporting (`work-pull --only`):
+   ```
+   python3 scripts/audit.py --preflight --require-shipped docs/features/<slug-a>/ docs/features/<slug-b>/
+   ```
+   Preflight exits `1` if any spec has a `CONTRADICTION`, an expired `accepted.until:` (even while still `implementing`), or is not `status: shipped` when `--require-shipped` is set. Use `--json` for hooks/CI.
 
 ---
 

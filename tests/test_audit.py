@@ -2575,6 +2575,146 @@ def rotate_stub_nested_comments_open_in() -> list[str]:
     return problems
 
 
+def preflight_checks() -> list[str]:
+    problems = []
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        shutil.copy(FIXTURES / "_profile.fixture.yml", tmp_path / "_profile.fixture.yml")
+
+        def copy_with_profile(src_name: str, dst_name: str) -> Path:
+            dst = tmp_path / dst_name
+            shutil.copytree(FIXTURES / src_name, dst)
+            fp = dst / "_facts.yml"
+            txt = fp.read_text(encoding="utf-8")
+            txt = txt.replace("profile: ../_profile.fixture.yml", "profile: _profile.fixture.yml")
+            fp.write_text(txt, encoding="utf-8")
+            return dst
+
+        ship_ready = copy_with_profile("ship-ready", "ship-ready")
+
+        # 1. Clean implementing spec passes default preflight, fails --require-shipped
+        out_ok = subprocess.run(
+            [sys.executable, str(AUDIT), "--preflight", str(ship_ready),
+             "--repo-root", str(tmp_path), "--today", "2026-10-15"],
+            capture_output=True, text=True,
+        )
+        if out_ok.returncode != 0:
+            problems.append(f"preflight clean: expected exit 0, got {out_ok.returncode}\n{out_ok.stdout}\n{out_ok.stderr}")
+        if "PASS" not in out_ok.stdout or "preflight: 1/1 passed, 0 failed" not in out_ok.stdout:
+            problems.append(f"preflight clean: unexpected output:\n{out_ok.stdout}")
+
+        out_req = subprocess.run(
+            [sys.executable, str(AUDIT), "--preflight", "--require-shipped", str(ship_ready),
+             "--repo-root", str(tmp_path), "--today", "2026-10-15"],
+            capture_output=True, text=True,
+        )
+        if out_req.returncode != 1:
+            problems.append(f"preflight --require-shipped: expected exit 1, got {out_req.returncode}\n{out_req.stdout}")
+        if "not shipped (status=implementing)" not in out_req.stdout:
+            problems.append(f"preflight --require-shipped: missing not-shipped reason:\n{out_req.stdout}")
+
+        # 2. Multi-spec: clean + expired accepted risk on implementing set + contradiction set
+        exp_spec = copy_with_profile("accepted-risk-due", "exp-impl")
+        ft = (exp_spec / "_facts.yml").read_text(encoding="utf-8")
+        ft = re.sub(r"^status:\s*\S+", "status: implementing", ft, flags=re.M)
+        (exp_spec / "_facts.yml").write_text(ft, encoding="utf-8")
+
+        bad_spec = copy_with_profile("shipped-asserted", "shipped-asserted")
+
+        # Today 2027-01-01 makes accepted-risk-due's accepted.until expired even while implementing
+        out_multi = subprocess.run(
+            [sys.executable, str(AUDIT), "--preflight",
+             str(ship_ready), str(exp_spec), str(bad_spec),
+             "--repo-root", str(tmp_path), "--today", "2027-01-01", "--json"],
+            capture_output=True, text=True,
+        )
+        if out_multi.returncode != 1:
+            problems.append(f"preflight multi: expected exit 1, got {out_multi.returncode}\n{out_multi.stderr}")
+        else:
+            data = json.loads(out_multi.stdout)
+            if not data.get("preflight") or data.get("passed") != 1 or data.get("failed") != 2:
+                problems.append(f"preflight multi json: unexpected summary: {data}")
+            specs = data.get("specs") or []
+            if len(specs) != 3:
+                problems.append(f"preflight multi json: expected 3 specs, got {len(specs)}")
+            else:
+                if not specs[0]["ok"]:
+                    problems.append(f"preflight multi: ship-ready should pass: {specs[0]}")
+                if specs[1]["ok"] or not specs[1]["expired_risks"]:
+                    problems.append(f"preflight multi: implementing spec with expired risk should fail: {specs[1]}")
+                if specs[2]["ok"] or specs[2]["contradictions"] == 0:
+                    problems.append(f"preflight multi: shipped-asserted should fail on contradictions: {specs[2]}")
+
+        # 3. Missing _facts.yml exits 2
+        empty_dir = tmp_path / "not-a-spec"
+        empty_dir.mkdir()
+        out_missing = subprocess.run(
+            [sys.executable, str(AUDIT), "--preflight", str(empty_dir)],
+            capture_output=True, text=True,
+        )
+        if out_missing.returncode != 2:
+            problems.append(f"preflight missing: expected exit 2, got {out_missing.returncode}")
+
+        # 4. Multiple spec_dir without --preflight is refused
+        out_bad = subprocess.run(
+            [sys.executable, str(AUDIT), str(ship_ready), str(bad_spec)],
+            capture_output=True, text=True,
+        )
+        if out_bad.returncode != 2:
+            problems.append(f"multi spec_dir without --preflight: expected exit 2, got {out_bad.returncode}")
+
+    return problems
+
+
+def rc_deltas_checks() -> list[str]:
+    problems = []
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        shutil.copy(FIXTURES / "_profile.fixture.yml", tmp_path / "_profile.fixture.yml")
+        spec = tmp_path / "rc-deltas"
+        shutil.copytree(FIXTURES / "ship-ready", spec)
+        fp = spec / "_facts.yml"
+        base_txt = fp.read_text(encoding="utf-8").replace(
+            "profile: ../_profile.fixture.yml", "profile: _profile.fixture.yml"
+        )
+
+        # 1. Valid rc_deltas produces no check 28 or check 45 findings
+        valid_txt = base_txt.replace(
+            "  shipped_in: null      # release tag once merged",
+            "  shipped_in: null      # release tag once merged\n"
+            "  rc_deltas:\n"
+            "    - { commit: '3f2a1c9', date: 2026-10-14, what: 'toast duration 6s', because: 'owner rc feedback' }",
+        )
+        fp.write_text(valid_txt, encoding="utf-8")
+        out = subprocess.run(
+            [sys.executable, str(AUDIT), str(spec), "--repo-root", str(tmp_path), "--json"],
+            capture_output=True, text=True,
+        )
+        findings = json.loads(out.stdout)["findings"]
+        bad = [f for f in findings if "rc_deltas" in f.get("where", "") or "rc_deltas" in f.get("what", "")]
+        if bad:
+            problems.append(f"rc_deltas valid: unexpected findings: {bad}")
+
+        # 2. Malformed rc_deltas triggers check 28 DRIFT
+        malformed_txt = base_txt.replace(
+            "  shipped_in: null      # release tag once merged",
+            "  shipped_in: null      # release tag once merged\n"
+            "  rc_deltas:\n"
+            "    - { commit: '3f2a1c9', date: 2026-10-14, what: 'toast duration 6s' }",
+        )
+        fp.write_text(malformed_txt, encoding="utf-8")
+        out2 = subprocess.run(
+            [sys.executable, str(AUDIT), str(spec), "--repo-root", str(tmp_path), "--json"],
+            capture_output=True, text=True,
+        )
+        findings2 = json.loads(out2.stdout)["findings"]
+        hit = [f for f in findings2 if "28" in f.get("check", "") and "tracking.rc_deltas[0]" in f.get("where", "") and "because" in f.get("what", "")]
+        if not hit:
+            problems.append(f"rc_deltas malformed: expected check 28 finding for missing because, got: {findings2}")
+
+    return problems
+
+
 def main() -> int:
     verbose = "-v" in sys.argv
     failures, total = [], 0
@@ -2639,6 +2779,10 @@ def main() -> int:
     failures += profile_identity_survives_worktrees()
     total += 1
     failures += yaml_errors_name_their_position()
+    total += 1
+    failures += preflight_checks()
+    total += 1
+    failures += rc_deltas_checks()
     for fixture, extra, expect, reject in FLAG_CASES:
         findings = run(fixture, extra)
         for check, text in expect:

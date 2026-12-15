@@ -2220,6 +2220,37 @@ def check_tracking(facts: dict, repo_root: Path, f: Findings) -> None:
               "the work exists somewhere trackable by now; an empty tracking block "
               "in a shipped set is a field nobody went back to fill",
               "28 tracking vs reality")
+    rc_deltas = tracking.get("rc_deltas")
+    if rc_deltas is not None:
+        if not isinstance(rc_deltas, list):
+            f.add(DRIFT, "tracking.rc_deltas",
+                  "`rc_deltas:` must be a list of `{commit|pr, date, what, because}` dicts",
+                  "record each post-RC adjustment as a mapping entry in `tracking.rc_deltas[]`",
+                  "28 tracking vs reality")
+        else:
+            for idx, item in enumerate(rc_deltas):
+                label = f"tracking.rc_deltas[{idx}]"
+                if not isinstance(item, dict):
+                    f.add(DRIFT, label, "must be a mapping `{commit|pr, date, what, because}`",
+                          "replace with a dict carrying commit (or pr), date, what, because",
+                          "28 tracking vs reality")
+                    continue
+                missing = []
+                if not (item.get("commit") or item.get("pr")):
+                    missing.append("commit|pr")
+                for req in ("date", "what", "because"):
+                    if not item.get(req):
+                        missing.append(req)
+                if missing:
+                    f.add(DRIFT, label,
+                          f"missing required field(s): {', '.join(missing)}",
+                          "a post-RC delta needs commit/pr, ISO date, what changed, and because",
+                          "28 tracking vs reality")
+                elif to_date(item.get("date")) is None:
+                    f.add(DRIFT, label,
+                          f"date `{item.get('date')}` is not a valid ISO date",
+                          "use YYYY-MM-DD",
+                          "28 tracking vs reality")
 
 
 def check_provider_behavior(facts: dict, f: Findings) -> None:
@@ -3156,6 +3187,42 @@ def check_cross_set_value_parity(facts: dict, prose: dict[str, str],
 EXPIRY_WARNING_DAYS = 14
 
 
+def expired_accepted_risks(facts: dict, today: datetime.date | None = None
+                           ) -> list[dict]:
+    """Active asserted defects whose `accepted.until:` has already passed.
+    Unlike G1 in status_gate() — which only fires once `status: shipped` —
+    preflight surfaces expired deferrals on any stage so they cannot sit
+    silently past their deadline."""
+    today = today or datetime.date.today()
+    out = []
+    for d in facts.get("defects") or []:
+        if not isinstance(d, dict):
+            continue
+        if norm(d.get("status")) in ("dead", "fixed"):
+            continue
+        if norm(d.get("basis")) != "asserted":
+            continue
+        state, detail = accepted_state(d, today)
+        if state == "expired":
+            acc = d.get("accepted") or {}
+            until = acc.get("until")
+            if isinstance(until, datetime.datetime):
+                until = until.date()
+            elif not isinstance(until, datetime.date):
+                try:
+                    until = datetime.date.fromisoformat(str(until).strip())
+                except ValueError:
+                    until = None
+            days_overdue = (today - until).days if until else None
+            out.append({
+                "id": str(d.get("id", "?")),
+                "detail": detail,
+                "until": until.isoformat() if until else str(acc.get("until", "")),
+                "days_overdue": days_overdue,
+            })
+    return out
+
+
 def due_accepted_risks(facts: dict, today: datetime.date | None = None
                        ) -> list[tuple[str, str, str, int | None]]:
     """Accepted risks due within EXPIRY_WARNING_DAYS. Factored so report() and
@@ -3240,7 +3307,7 @@ DATED_KEY = re.compile(r"[_-]\d{4}[_-]\d{2}[_-]\d{2}$")
 HISTORY_NOTE_MAX = 600
 # prose the rules require in the registry: never fired on, never descended into
 HISTORY_EXEMPT = {"outcome", "correction", "retired_because", "falsified_by", "accepted",
-                  "conditions", "claim", "item", "value", "attempts"}
+                  "conditions", "claim", "item", "value", "attempts", "rc_deltas"}
 
 
 def check_history_in_registry(facts: dict, f: Findings) -> None:
@@ -6429,9 +6496,224 @@ def report(f: Findings, cands: Candidates, facts: dict, in_scope, deferred,
     return exit_code
 
 
+def run_mechanized_checks(
+    facts: dict,
+    spec_dir: Path,
+    repo_root: Path,
+    root_is_real: bool,
+    today: datetime.date | None = None,
+    declared_status: str | None = None,
+    as_status: str | None = None,
+) -> tuple[Findings, Candidates, list[dict], list[dict], dict[str, str], object, str | None]:
+    """Run every mechanized check on one loaded registry. Shared by full audit
+    and `--preflight` so the two can never drift."""
+    rank, in_scope, deferred = resolve_stage(facts, spec_dir)
+    prose = {d["file"]: d["path"].read_text(encoding="utf-8")
+             for d in in_scope if d["exists"]}
+    if not prose:
+        for path in sorted(spec_dir.glob("[0-9][0-9]*.md")):
+            prose[path.name] = path.read_text(encoding="utf-8")
+
+    f, c = Findings(), Candidates()
+    check_top_level_keys(facts, f)
+    check_docs_on_disk(in_scope, deferred, f)
+    check_sibling_docs(facts, spec_dir, repo_root, f)
+    check_basis_gates(facts, f, today)
+    check_declared_dependencies(facts, f)
+    check_changes_vocabulary(facts, f)
+    check_acceptance_state(facts, rank, f)
+    check_dead_dependency_cascade(facts, f)
+    check_changes_decision_cascade(facts, f)
+    check_changes_defect_cascade(facts, f)
+    check_fixes_landed(facts, f)
+    check_defect_status_vocabulary(facts, f)
+    check_unique_ids(facts, f)
+    tree, checkout = spec_tree(facts, spec_dir, repo_root, root_is_real)
+    check_source_coverage(facts, repo_root, rank, f, tree)
+    check_built_state(facts, repo_root, rank, f, tree)
+    check_planned_landed(facts, repo_root, rank, root_is_real, c, tree)
+    check_revision_order(facts, prose, f)
+    check_provisional_markers(facts, prose, f)
+    check_contract_code(facts, repo_root, f, c, tree)
+    check_file_existence(facts, repo_root, rank, f, tree)
+    check_anchors(facts, prose, repo_root, f, tree)
+    check_orphan_and_dangling_ids(facts, prose, f)
+    check_phase_numbering(prose, f)
+    check_evidence_cmd_runnable(facts, f)
+    check_placeholders(facts, f)
+    check_tracking(facts, repo_root, f)
+    check_provider_behavior(facts, f)
+    check_sample_size(facts, prose, spec_dir, repo_root, f)
+    check_run_conditions(facts, spec_dir, repo_root, f)
+    check_aborted_runs(facts, f)
+    check_absence_of_signal(facts, f)
+    check_derived_evidence(facts, spec_dir, repo_root, f)
+    check_corrections(facts, prose, spec_dir, repo_root, f, c)
+    check_cross_set_value_parity(facts, prose, spec_dir, repo_root, f)
+    check_history_in_registry(facts, f)
+    check_doc_size(in_scope, f)
+    check_profile_and_log(facts, spec_dir, repo_root, root_is_real, f)
+    if not as_status or norm(as_status) == norm(declared_status or facts.get("status") or "draft"):
+        # Under --as-status the transition has not happened, so the log cannot
+        # record it yet; reporting that would be the one finding the preview itself
+        # manufactures.
+        check_log_stage(facts, spec_dir, f)
+    check_log_integrity(facts, spec_dir, repo_root, f)
+    check_prose_orphans(facts, prose, c)
+    check_contract_shape(facts, prose, c)
+    check_cross_refs(facts, prose, in_scope, c)
+    check_doc02_executability(facts, prose, in_scope, c)
+    check_doc_freshness(facts, prose, rank, c)
+    check_tests_doc_decisions(facts, prose, c)
+    check_doc02_code_drift(facts, prose, in_scope, rank, repo_root, c, tree)
+    return f, c, in_scope, deferred, prose, tree, checkout
+
+
+def run_preflight(
+    spec_dirs: list[str],
+    repo_root_arg: str | None = None,
+    today: datetime.date | None = None,
+    require_shipped: bool = False,
+    as_json: bool = False,
+) -> int:
+    """Concise multi-spec gate check for PR/release closeout and work-pull hooks.
+    Fails (exit 1) on any CONTRADICTION, expired accepted risk, or (when
+    `require_shipped`) non-shipped status. Exits 2 if any spec cannot be loaded."""
+    results = []
+    had_load_error = False
+    had_failure = False
+
+    for raw_dir in spec_dirs:
+        spec_dir = Path(raw_dir).resolve()
+        facts_path = spec_dir / "_facts.yml"
+        if not facts_path.is_file():
+            had_load_error = True
+            results.append({
+                "spec_dir": str(spec_dir),
+                "feature": spec_dir.name,
+                "status": None,
+                "ok": False,
+                "error": f"no _facts.yml in {spec_dir} — not a feature-spec set.",
+            })
+            continue
+        try:
+            facts = load_facts(facts_path)
+        except yaml.YAMLError as exc:
+            had_load_error = True
+            results.append({
+                "spec_dir": str(spec_dir),
+                "feature": spec_dir.name,
+                "status": None,
+                "ok": False,
+                "error": yaml_error_report(facts_path, exc),
+            })
+            continue
+
+        repo_root, root_is_real = repo_root_for(spec_dir, repo_root_arg)
+        status = str(facts.get("status") or "draft")
+        feature = str(facts.get("feature") or spec_dir.name)
+        f, _c, _in_scope, _deferred, _prose, _tree, _checkout = run_mechanized_checks(
+            facts, spec_dir, repo_root, root_is_real, today=today,
+            declared_status=status,
+        )
+        sort_findings(f)
+        contradictions = [x for x in f.items if x["severity"] == CONTRADICTION]
+        drift_n = f.count(DRIFT)
+        polish_n = f.count(POLISH)
+        expired = expired_accepted_risks(facts, today)
+        ready = ship_readiness(facts, today)
+        if ready is None and norm(status) != "shipped" and require_shipped:
+            ready = {
+                "blockers": len(ship_blockers(facts, today)),
+                "unbuilt": len(planned_unbuilt(facts)),
+            }
+
+        reasons: list[str] = []
+        if contradictions:
+            reasons.append(f"{len(contradictions)} contradiction(s)")
+        if expired:
+            reasons.append(f"{len(expired)} expired accepted risk(s)")
+        if require_shipped and norm(status) != "shipped":
+            reasons.append(f"not shipped (status={status})")
+
+        ok = not reasons
+        if not ok:
+            had_failure = True
+
+        results.append({
+            "spec_dir": str(spec_dir),
+            "feature": feature,
+            "status": status,
+            "ok": ok,
+            "contradictions": len(contradictions),
+            "drift": drift_n,
+            "polish": polish_n,
+            "expired_risks": expired,
+            "ship_ready": ready,
+            "reasons": reasons,
+            "contradiction_items": contradictions,
+        })
+
+    passed_n = sum(1 for r in results if r["ok"])
+    failed_n = len(results) - passed_n
+
+    if as_json:
+        print(json.dumps({
+            "preflight": True,
+            "require_shipped": require_shipped,
+            "passed": passed_n,
+            "failed": failed_n,
+            "specs": results,
+        }, indent=2, ensure_ascii=False))
+    else:
+        for r in results:
+            if r.get("error"):
+                print(f"ERROR {r['feature']} — {r['error']}")
+                continue
+            tag = "PASS" if r["ok"] else "FAIL"
+            parts = [
+                f"status={r['status']}",
+                f"{r['contradictions']} contradictions",
+            ]
+            if r["expired_risks"]:
+                exp_ids = ", ".join(
+                    f"{e['id']} {e['days_overdue']}d" if e["days_overdue"] is not None else e["id"]
+                    for e in r["expired_risks"]
+                )
+                parts.append(f"{len(r['expired_risks'])} expired ({exp_ids})")
+            else:
+                parts.append("0 expired")
+            if r["ship_ready"] is not None:
+                sr = r["ship_ready"]
+                sr_str = f"{sr['blockers']} ship-blocker{'s' if sr['blockers'] != 1 else ''}"
+                if sr["unbuilt"]:
+                    sr_str += f" (+{sr['unbuilt']} unbuilt)"
+                parts.append(sr_str)
+            parts.append(f"{r['drift']} drift")
+            print(f"{tag:<5} {r['feature']}  " + " · ".join(parts))
+            if not r["ok"]:
+                for x in r["contradiction_items"]:
+                    print(f"  - {x['where']}: {x['what']} [check {x['check']}]")
+                for e in r["expired_risks"]:
+                    print(f"  - expired accepted risk: defects.{e['id']} — {e['detail']}")
+                if require_shipped and norm(r["status"]) != "shipped":
+                    print(f"  - not shipped (status={r['status']})")
+        print(f"\npreflight: {passed_n}/{len(results)} passed, {failed_n} failed")
+
+    if had_load_error:
+        return 2
+    return 1 if had_failure else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("spec_dir")
+    ap.add_argument("spec_dir", nargs="+",
+                    help="spec directory (multiple allowed with --preflight)")
+    ap.add_argument("--preflight", action="store_true",
+                    help="concise gate check across one or more spec dirs "
+                         "(contradictions, expired accepted risks, ship-readiness)")
+    ap.add_argument("--require-shipped", action="store_true",
+                    help="with --preflight: fail any spec whose status is not `shipped`")
     ap.add_argument("--repo-root", default=None,
                     help="anchor/file resolution root (default: git toplevel)")
     ap.add_argument("--json", action="store_true")
@@ -6500,6 +6782,25 @@ def main(argv: list[str] | None = None) -> int:
                     help="print the cut, archive name, stage carry and exact shell "
                          "commands to rotate _log.md, and exit without auditing")
     args = ap.parse_args(argv)
+    if args.require_shipped and not args.preflight:
+        ap.error("--require-shipped requires --preflight")
+    if len(args.spec_dir) > 1 and not args.preflight:
+        ap.error("multiple spec_dir arguments require --preflight")
+    if args.preflight:
+        for flag, on in (("--open", args.open), ("--index", args.index),
+                         ("--doc-index", args.doc_index), ("--get", args.get is not None),
+                         ("--read-line", args.read_line is not None),
+                         ("--edits-line", args.edits_line is not None),
+                         ("--entry", args.entry is not None),
+                         ("--next-tag", args.next_tag),
+                         ("--rotate-plan", args.rotate_plan),
+                         ("--baseline/--write-baseline",
+                          bool(args.baseline or args.write_baseline)),
+                         ("--as-status", bool(args.as_status)),
+                         ("--full", args.full),
+                         ("--no-matrix", args.no_matrix)):
+            if on:
+                ap.error(f"--preflight cannot be used with {flag}")
     if args.compact and not args.open:
         ap.error("--compact only has effect with --open")
     if args.cites is not None and not args.doc_index:
@@ -6558,7 +6859,16 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError:
             ap.error(f"--today {args.today!r} is not a YYYY-MM-DD date")
 
-    spec_dir = Path(args.spec_dir).resolve()
+    if args.preflight:
+        return run_preflight(
+            args.spec_dir,
+            repo_root_arg=args.repo_root,
+            today=today,
+            require_shipped=args.require_shipped,
+            as_json=args.json,
+        )
+
+    spec_dir = Path(args.spec_dir[0]).resolve()
     facts_path = spec_dir / "_facts.yml"
     if not facts_path.is_file():
         sys.exit(f"no _facts.yml in {spec_dir} — not a feature-spec set.")
@@ -6734,65 +7044,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(msg, file=sys.stderr)
         return code
 
-    rank, in_scope, deferred = resolve_stage(facts, spec_dir)
-    prose = {d["file"]: d["path"].read_text(encoding="utf-8")
-             for d in in_scope if d["exists"]}
-    if not prose:
-        for path in sorted(spec_dir.glob("[0-9][0-9]*.md")):
-            prose[path.name] = path.read_text(encoding="utf-8")
-
-    f, c = Findings(), Candidates()
-    check_top_level_keys(facts, f)
-    check_docs_on_disk(in_scope, deferred, f)
-    check_sibling_docs(facts, spec_dir, repo_root, f)
-    check_basis_gates(facts, f, today)
-    check_declared_dependencies(facts, f)
-    check_changes_vocabulary(facts, f)
-    check_acceptance_state(facts, rank, f)
-    check_dead_dependency_cascade(facts, f)
-    check_changes_decision_cascade(facts, f)
-    check_changes_defect_cascade(facts, f)
-    check_fixes_landed(facts, f)
-    check_defect_status_vocabulary(facts, f)
-    check_unique_ids(facts, f)
-    tree, checkout = spec_tree(facts, spec_dir, repo_root, root_is_real)
-    check_source_coverage(facts, repo_root, rank, f, tree)
-    check_built_state(facts, repo_root, rank, f, tree)
-    check_planned_landed(facts, repo_root, rank, root_is_real, c, tree)
-    check_revision_order(facts, prose, f)
-    check_provisional_markers(facts, prose, f)
-    check_contract_code(facts, repo_root, f, c, tree)
-    check_file_existence(facts, repo_root, rank, f, tree)
-    check_anchors(facts, prose, repo_root, f, tree)
-    check_orphan_and_dangling_ids(facts, prose, f)
-    check_phase_numbering(prose, f)
-    check_evidence_cmd_runnable(facts, f)
-    check_placeholders(facts, f)
-    check_tracking(facts, repo_root, f)
-    check_provider_behavior(facts, f)
-    check_sample_size(facts, prose, spec_dir, repo_root, f)
-    check_run_conditions(facts, spec_dir, repo_root, f)
-    check_aborted_runs(facts, f)
-    check_absence_of_signal(facts, f)
-    check_derived_evidence(facts, spec_dir, repo_root, f)
-    check_corrections(facts, prose, spec_dir, repo_root, f, c)
-    check_cross_set_value_parity(facts, prose, spec_dir, repo_root, f)
-    check_history_in_registry(facts, f)
-    check_doc_size(in_scope, f)
-    check_profile_and_log(facts, spec_dir, repo_root, root_is_real, f)
-    if not args.as_status or norm(args.as_status) == norm(declared_status):
-        # Under --as-status the transition has not happened, so the log cannot
-        # record it yet; reporting that would be the one finding the preview itself
-        # manufactures.
-        check_log_stage(facts, spec_dir, f)
-    check_log_integrity(facts, spec_dir, repo_root, f)
-    check_prose_orphans(facts, prose, c)
-    check_contract_shape(facts, prose, c)
-    check_cross_refs(facts, prose, in_scope, c)
-    check_doc02_executability(facts, prose, in_scope, c)
-    check_doc_freshness(facts, prose, rank, c)
-    check_tests_doc_decisions(facts, prose, c)
-    check_doc02_code_drift(facts, prose, in_scope, rank, repo_root, c, tree)
+    f, c, in_scope, deferred, prose, tree, checkout = run_mechanized_checks(
+        facts, spec_dir, repo_root, root_is_real, today=today,
+        declared_status=declared_status, as_status=args.as_status,
+    )
 
     baseline_dict = None
     if args.baseline:

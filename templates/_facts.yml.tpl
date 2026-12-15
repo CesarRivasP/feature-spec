@@ -45,6 +45,12 @@ tracking:
   shipped_in: null      # release tag once merged, e.g. hotfix/v1.4.1
   shipped_on: null      # publication date. `scripts/ship.py <dir> --tag <tag>` writes
   release_url: null     #   these three, flips status: and appends the revision
+  rc_deltas: []         # OPTIONAL. Post-RC field adjustments (rc1..rcN) recorded by
+                        #   commit/PR + reason without rewriting docs 02/03 line by line:
+                        #   - { commit: '3f2a1c9', date: YYYY-MM-DD,
+                        #       what: '...', because: '...' }
+                        #   Never exempts G1 (asserted root causes still need evidence
+                        #   or a live `accepted:` block with `until:`).
   blocked_by: null      # external owner + their clock, if any
 
 dates:

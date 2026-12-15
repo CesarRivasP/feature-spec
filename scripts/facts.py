@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """facts.py — append attempts to acceptance criteria, and update status in-place.
 
-    python3 scripts/facts.py add-attempt docs/features/<slug>/ <AC-id> \\
+    python3 scripts/facts.py add-attempt docs/features/<slug>/ <AC-id> [<AC-id> ...] \\
         --date YYYY-MM-DD --outcome {aborted_no_conditions,failed,passed} \\
         [--round R<n>] [--env TEXT] [--note TEXT] [--aborted-because TEXT] \\
         [--status {executed,approved}] [--dry] [--repo-root DIR]
@@ -295,57 +295,26 @@ def add_attempt_cmd(args: argparse.Namespace) -> int:
             print(f"refused — {name} cannot contain newlines", file=sys.stderr)
             return 2
 
-    # 2. Criterion matching
+    # 2. Criterion matching (validate all IDs before editing anything)
+    ac_ids: list[str] = list(args.ac_ids)
+    seen_ids: set[str] = set()
+    dups: list[str] = []
+    for aid in ac_ids:
+        if aid in seen_ids and aid not in dups:
+            dups.append(aid)
+        seen_ids.add(aid)
+    if dups:
+        print(f"refused — duplicate criterion id(s) in arguments: {', '.join(dups)}", file=sys.stderr)
+        return 2
+
     acceptance_list = facts.get("acceptance") or []
     if not isinstance(acceptance_list, list):
         print("refused — acceptance is not a list; edit by hand", file=sys.stderr)
         return 2
 
-    matched_dicts = [
-        item for item in acceptance_list
-        if isinstance(item, dict) and str(item.get("id")) == args.ac_id
-    ]
-
-    if len(matched_dicts) > 1:
-        print(f"refused — multiple criteria with id `{args.ac_id}` in acceptance[]", file=sys.stderr)
-        return 2
-
-    if not matched_dicts:
-        # Check if matched a string criterion
-        for item in acceptance_list:
-            if not isinstance(item, dict):
-                s = str(item)
-                if re.match(rf"^{re.escape(args.ac_id)}\b", s) or s.startswith(args.ac_id):
-                    print(
-                        f"refused — criterion `{args.ac_id}` is a plain string; convert to {{ id: {args.ac_id}, item: ... }} to address it",
-                        file=sys.stderr,
-                    )
-                    return 2
-        print(f"refused — no criterion with id `{args.ac_id}` in acceptance[]", file=sys.stderr)
-        return 2
-
-    target_dict = matched_dicts[0]
-
-    # 3. Order validation
-    attempts_existing = target_dict.get("attempts") or []
-    if isinstance(attempts_existing, list) and attempts_existing:
-        last_d = None
-        for a in reversed(attempts_existing):
-            if isinstance(a, dict) and a.get("date"):
-                last_d = to_date(a.get("date"))
-                if last_d:
-                    break
-        new_d = to_date(args.date)
-        if last_d and new_d and new_d < last_d:
-            print(
-                f"refused — date `{args.date}` is older than last attempt `{last_d}` (attempts are oldest first)",
-                file=sys.stderr,
-            )
-            return 2
-
-    # 4. Idempotency check
+    new_d = to_date(args.date)
     new_attempt_data = {
-        "date": to_date(args.date),
+        "date": new_d,
         "round": args.round or None,
         "outcome": args.outcome,
         "aborted_because": args.aborted_because or None,
@@ -353,36 +322,99 @@ def add_attempt_cmd(args: argparse.Namespace) -> int:
         "note": args.note or None,
     }
 
-    for idx, existing in enumerate(attempts_existing):
-        if not isinstance(existing, dict):
-            continue
-        ex_d = to_date(existing.get("date"))
-        ex_rnd = existing.get("round") or None
-        ex_out = norm(existing.get("outcome"))
-        if ex_d == new_attempt_data["date"] and ex_rnd == new_attempt_data["round"] and ex_out == new_attempt_data["outcome"]:
-            # Same (date, round, outcome)
-            ex_aborted = existing.get("aborted_because") or None
-            ex_env = existing.get("env") or None
-            ex_note = existing.get("note") or None
-            if (
-                ex_aborted == new_attempt_data["aborted_because"]
-                and ex_env == new_attempt_data["env"]
-                and ex_note == new_attempt_data["note"]
-            ):
-                print(f"already recorded: acceptance[{args.ac_id}].attempts[{idx}]")
-                stamp = version_stamp(
-                    facts_path.name,
-                    facts_path.read_bytes(),
-                    f"acceptance[{args.ac_id}] attempt {args.date}",
-                )
-                print(f"**Edits:** {stamp}")
-                return 0
-            else:
+    # Plan per AC: ("already", idx) | ("status_only", idx) | ("add", None)
+    plan: list[tuple[str, str, int | None]] = []
+    for aid in ac_ids:
+        matched_dicts = [
+            item for item in acceptance_list
+            if isinstance(item, dict) and str(item.get("id")) == aid
+        ]
+        if len(matched_dicts) > 1:
+            print(f"refused — multiple criteria with id `{aid}` in acceptance[]", file=sys.stderr)
+            return 2
+        if not matched_dicts:
+            for item in acceptance_list:
+                if not isinstance(item, dict):
+                    s = str(item)
+                    if re.match(rf"^{re.escape(aid)}\b", s) or s.startswith(aid):
+                        print(
+                            f"refused — criterion `{aid}` is a plain string; convert to {{ id: {aid}, item: ... }} to address it",
+                            file=sys.stderr,
+                        )
+                        return 2
+            print(f"refused — no criterion with id `{aid}` in acceptance[]", file=sys.stderr)
+            return 2
+
+        target_dict = matched_dicts[0]
+
+        # 3. Order validation
+        attempts_existing = target_dict.get("attempts") or []
+        if isinstance(attempts_existing, list) and attempts_existing:
+            last_d = None
+            for a in reversed(attempts_existing):
+                if isinstance(a, dict) and a.get("date"):
+                    last_d = to_date(a.get("date"))
+                    if last_d:
+                        break
+            if last_d and new_d and new_d < last_d:
                 print(
-                    "refused — attempts are append-only; a correction is a hand edit",
+                    f"refused — {aid}: date `{args.date}` is older than last attempt `{last_d}` (attempts are oldest first)",
                     file=sys.stderr,
                 )
                 return 2
+
+        # 4. Idempotency check
+        matched_idx: int | None = None
+        for idx, existing in enumerate(attempts_existing):
+            if not isinstance(existing, dict):
+                continue
+            ex_d = to_date(existing.get("date"))
+            ex_rnd = existing.get("round") or None
+            ex_out = norm(existing.get("outcome"))
+            if ex_d == new_attempt_data["date"] and ex_rnd == new_attempt_data["round"] and ex_out == new_attempt_data["outcome"]:
+                ex_aborted = existing.get("aborted_because") or None
+                ex_env = existing.get("env") or None
+                ex_note = existing.get("note") or None
+                if (
+                    ex_aborted == new_attempt_data["aborted_because"]
+                    and ex_env == new_attempt_data["env"]
+                    and ex_note == new_attempt_data["note"]
+                ):
+                    matched_idx = idx
+                    break
+                else:
+                    print(
+                        f"refused — {aid}: attempts are append-only; a correction is a hand edit",
+                        file=sys.stderr,
+                    )
+                    return 2
+
+        if matched_idx is not None:
+            needs_status = bool(
+                args.status
+                and (
+                    norm(target_dict.get("status")) != args.status
+                    or to_date(target_dict.get("verified_on")) != new_d
+                )
+            )
+            plan.append((aid, "status_only" if needs_status else "already", matched_idx))
+        else:
+            plan.append((aid, "add", None))
+
+    ids_label = ",".join(ac_ids)
+    already_items = [(aid, idx) for aid, mode, idx in plan if mode == "already"]
+    to_edit = [(aid, mode) for aid, mode, _ in plan if mode != "already"]
+
+    if not to_edit:
+        for aid, idx in already_items:
+            print(f"already recorded: acceptance[{aid}].attempts[{idx}]")
+        stamp = version_stamp(
+            facts_path.name,
+            facts_path.read_bytes(),
+            f"acceptance[{ids_label}] attempt {args.date}",
+        )
+        print(f"**Edits:** {stamp}")
+        return 0
 
     # 5. Editing as text with node marks
     original_text = facts_path.read_text(encoding="utf-8")
@@ -405,7 +437,6 @@ def add_attempt_cmd(args: argparse.Namespace) -> int:
         print("refused — entry or document has anchors, aliases, or custom tags; edit by hand", file=sys.stderr)
         return 3
 
-    # Locate criterion node
     acc_node_pair = next(
         ((k, v) for k, v in root.value if isinstance(k, yaml.ScalarNode) and k.value == "acceptance"),
         None,
@@ -414,7 +445,7 @@ def add_attempt_cmd(args: argparse.Namespace) -> int:
         print("cannot edit: `acceptance` sequence not found", file=sys.stderr)
         return 3
 
-    def find_item_node(doc_root: yaml.MappingNode) -> yaml.MappingNode | None:
+    def find_item_node(doc_root: yaml.MappingNode, target_id: str) -> yaml.MappingNode | None:
         p = next(
             ((k, v) for k, v in doc_root.value if isinstance(k, yaml.ScalarNode) and k.value == "acceptance"),
             None,
@@ -424,57 +455,71 @@ def add_attempt_cmd(args: argparse.Namespace) -> int:
         for item in p[1].value:
             if isinstance(item, yaml.MappingNode):
                 for ik, iv in item.value:
-                    if isinstance(ik, yaml.ScalarNode) and ik.value == "id" and isinstance(iv, yaml.ScalarNode) and iv.value == args.ac_id:
+                    if isinstance(ik, yaml.ScalarNode) and ik.value == "id" and isinstance(iv, yaml.ScalarNode) and iv.value == target_id:
                         return item
         return None
 
-    item_node = find_item_node(root)
-    if not item_node:
-        print(f"cannot find node for acceptance criterion `{args.ac_id}`", file=sys.stderr)
-        return 3
-
-    entry_text = original_text[item_node.start_mark.index : item_node.end_mark.index]
-    if re.search(r"(?:^|\s)[&*][A-Za-z0-9_-]+", entry_text):
-        print("refused — entry has anchors or aliases; edit by hand", file=sys.stderr)
-        return 3
+    # Pre-check every target node exists and has no anchors/aliases before modifying working_text
+    for aid, _ in to_edit:
+        node = find_item_node(root, aid)
+        if not node:
+            print(f"cannot find node for acceptance criterion `{aid}`", file=sys.stderr)
+            return 3
+        entry_text = original_text[node.start_mark.index : node.end_mark.index]
+        if re.search(r"(?:^|\s)[&*][A-Za-z0-9_-]+", entry_text):
+            print(f"refused — entry `{aid}` has anchors or aliases; edit by hand", file=sys.stderr)
+            return 3
 
     working_text = original_text
-
-    # Apply --status if requested
-    if args.status:
-        try:
-            working_text = apply_status(working_text, item_node, args.status, args.date)
-        except Exception as exc:
-            print(f"cannot apply status: {exc}; edit by hand", file=sys.stderr)
-            return 3
-
-        # Re-compose to get updated marks for the attempt insertion
-        try:
-            docs = list(yaml.compose_all(working_text))
-        except yaml.YAMLError as exc:
-            print(yaml_error_report(facts_path, exc), file=sys.stderr)
-            return 3
-        root = docs[-1]
-        item_node = find_item_node(root)
+    for step_idx, (aid, mode) in enumerate(to_edit):
+        if step_idx > 0:
+            try:
+                docs = list(yaml.compose_all(working_text))
+            except yaml.YAMLError as exc:
+                print(yaml_error_report(facts_path, exc), file=sys.stderr)
+                return 3
+            root = docs[-1]
+        item_node = find_item_node(root, aid)
         if not item_node:
-            print(f"cannot find node after status update for `{args.ac_id}`", file=sys.stderr)
+            print(f"cannot find node for acceptance criterion `{aid}`", file=sys.stderr)
             return 3
 
-    # Apply attempt
-    try:
-        new_text = apply_attempt(
-            working_text,
-            item_node,
-            args.date,
-            args.round,
-            args.outcome,
-            args.aborted_because,
-            args.env,
-            args.note,
-        )
-    except Exception as exc:
-        print(f"cannot insert attempt: {exc}; edit by hand", file=sys.stderr)
-        return 3
+        if args.status:
+            try:
+                working_text = apply_status(working_text, item_node, args.status, args.date)
+            except Exception as exc:
+                print(f"cannot apply status on `{aid}`: {exc}; edit by hand", file=sys.stderr)
+                return 3
+
+            if mode == "add":
+                try:
+                    docs = list(yaml.compose_all(working_text))
+                except yaml.YAMLError as exc:
+                    print(yaml_error_report(facts_path, exc), file=sys.stderr)
+                    return 3
+                root = docs[-1]
+                item_node = find_item_node(root, aid)
+                if not item_node:
+                    print(f"cannot find node after status update for `{aid}`", file=sys.stderr)
+                    return 3
+
+        if mode == "add":
+            try:
+                working_text = apply_attempt(
+                    working_text,
+                    item_node,
+                    args.date,
+                    args.round,
+                    args.outcome,
+                    args.aborted_because,
+                    args.env,
+                    args.note,
+                )
+            except Exception as exc:
+                print(f"cannot insert attempt on `{aid}`: {exc}; edit by hand", file=sys.stderr)
+                return 3
+
+    new_text = working_text
 
     # 6. Post-edit gates in memory
     # 6a. Round trip
@@ -489,39 +534,40 @@ def add_attempt_cmd(args: argparse.Namespace) -> int:
         print("refused — round-trip check failed: document count changed", file=sys.stderr)
         return 3
 
-    # Check documents before last
     if new_docs[:-1] != old_docs[:-1]:
         print("refused — round-trip check failed: frontmatter documents modified", file=sys.stderr)
         return 3
 
     expected_doc = copy.deepcopy(old_docs[-1])
-    target_exp = next(
-        (e for e in (expected_doc.get("acceptance") or []) if isinstance(e, dict) and str(e.get("id")) == args.ac_id),
-        None,
-    )
-    if not target_exp:
-        print("refused — round-trip check failed: target criterion missing from expected", file=sys.stderr)
-        return 3
+    for aid, mode in to_edit:
+        target_exp = next(
+            (e for e in (expected_doc.get("acceptance") or []) if isinstance(e, dict) and str(e.get("id")) == aid),
+            None,
+        )
+        if not target_exp:
+            print(f"refused — round-trip check failed: target criterion `{aid}` missing from expected", file=sys.stderr)
+            return 3
 
-    if args.status:
-        target_exp["status"] = args.status
-        target_exp["verified_on"] = datetime.date.fromisoformat(args.date)
+        if args.status:
+            target_exp["status"] = args.status
+            target_exp["verified_on"] = datetime.date.fromisoformat(args.date)
 
-    if "attempts" not in target_exp or target_exp["attempts"] is None:
-        target_exp["attempts"] = []
+        if mode == "add":
+            if "attempts" not in target_exp or target_exp["attempts"] is None:
+                target_exp["attempts"] = []
 
-    exp_att: dict[str, Any] = {"date": datetime.date.fromisoformat(args.date)}
-    if args.round:
-        exp_att["round"] = args.round
-    exp_att["outcome"] = args.outcome
-    if args.aborted_because:
-        exp_att["aborted_because"] = args.aborted_because
-    if args.env:
-        exp_att["env"] = args.env
-    if args.note:
-        exp_att["note"] = args.note
+            exp_att: dict[str, Any] = {"date": datetime.date.fromisoformat(args.date)}
+            if args.round:
+                exp_att["round"] = args.round
+            exp_att["outcome"] = args.outcome
+            if args.aborted_because:
+                exp_att["aborted_because"] = args.aborted_because
+            if args.env:
+                exp_att["env"] = args.env
+            if args.note:
+                exp_att["note"] = args.note
 
-    target_exp["attempts"].append(exp_att)
+            target_exp["attempts"].append(exp_att)
 
     if new_docs[-1] != expected_doc:
         print("refused — round-trip check failed: parsed content does not match expected", file=sys.stderr)
@@ -530,14 +576,15 @@ def add_attempt_cmd(args: argparse.Namespace) -> int:
     # 6b. Audit gate
     old_facts = old_docs[-1]
     new_facts = new_docs[-1]
+    touched_where = {f"acceptance.{aid}" for aid, _ in to_edit}
 
     f_old = Findings()
     rank_old = STATUS_RANK.get(norm(old_facts.get("status")) or "draft", 0)
     check_acceptance_state(old_facts, rank_old, f_old)
     old_findings_ac = {
-        (f["what"], f["check"])
+        (f.get("where"), f["what"], f["check"])
         for f in f_old.items
-        if f.get("where") == f"acceptance.{args.ac_id}"
+        if f.get("where") in touched_where
     }
 
     f_new = Findings()
@@ -545,8 +592,8 @@ def add_attempt_cmd(args: argparse.Namespace) -> int:
     check_acceptance_state(new_facts, rank_new, f_new)
     new_findings_ac = [
         f for f in f_new.items
-        if f.get("where") == f"acceptance.{args.ac_id}"
-        and (f["what"], f["check"]) not in old_findings_ac
+        if f.get("where") in touched_where
+        and (f.get("where"), f["what"], f["check"]) not in old_findings_ac
     ]
 
     if new_findings_ac:
@@ -559,9 +606,13 @@ def add_attempt_cmd(args: argparse.Namespace) -> int:
     ed = Edit(facts_path)
     ed.lines = new_text.split("\n")
 
+    for aid, idx in already_items:
+        print(f"already recorded: acceptance[{aid}].attempts[{idx}]")
+
+    edited_label = ",".join(aid for aid, _ in to_edit)
     summary = (
         f"# facts add-attempt — {facts.get('feature', spec_dir.name)}: "
-        f"acceptance[{args.ac_id}] attempt {args.date} ({args.outcome})"
+        f"acceptance[{edited_label}] attempt {args.date} ({args.outcome})"
         f"{' — DRY RUN, nothing written' if args.dry else ''}\n"
     )
     print(summary)
@@ -569,12 +620,12 @@ def add_attempt_cmd(args: argparse.Namespace) -> int:
     if args.dry:
         if ed.changed():
             print(ed.diff())
-        stamp = version_stamp(facts_path.name, ed.after.encode("utf-8"), f"acceptance[{args.ac_id}] attempt {args.date}")
+        stamp = version_stamp(facts_path.name, ed.after.encode("utf-8"), f"acceptance[{edited_label}] attempt {args.date}")
         print(f"**Edits:** {stamp}")
     else:
         if ed.changed():
             facts_path.write_text(ed.after, encoding="utf-8")
-        stamp = version_stamp(facts_path.name, facts_path.read_bytes(), f"acceptance[{args.ac_id}] attempt {args.date}")
+        stamp = version_stamp(facts_path.name, facts_path.read_bytes(), f"acceptance[{edited_label}] attempt {args.date}")
         print(f"**Edits:** {stamp}")
 
     return 0
@@ -589,10 +640,10 @@ def main(argv: list[str] | None = None) -> int:
 
     att = sub.add_parser(
         "add-attempt",
-        help="Append an attempt to an acceptance criterion in _facts.yml",
+        help="Append an attempt to one or more acceptance criteria in _facts.yml",
     )
     att.add_argument("spec_dir", help="Path to spec directory (or _facts.yml)")
-    att.add_argument("ac_id", help="Criterion id (e.g. AC14)")
+    att.add_argument("ac_ids", nargs="+", metavar="AC_ID", help="One or more criterion ids (e.g. AC1 AC2 AC3)")
     att.add_argument("--date", required=True, help="Attempt date YYYY-MM-DD")
     att.add_argument(
         "--outcome",
