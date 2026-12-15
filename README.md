@@ -27,7 +27,7 @@ or, in a session, `/plugin install feature-spec --marketplace CesarRivasP/featur
 rm <your-repo>/.claude/skills/feature-spec        # a symlink: removes the link only
 ```
 
-Without the plugin system, copy the folder instead (per project, or `~/.claude/skills/` for all); pin with `git clone --branch v1.30.0 --depth 1 https://github.com/CesarRivasP/feature-spec.git`. Restart the session so the skill is picked up. No MCP servers: the skill is markdown, YAML and Python scripts.
+Without the plugin system (or for non-Claude agents such as Antigravity, Codex or OpenCode), copy or clone the folder instead (per project, `~/.claude/skills/`, or `~/.agents/skills/`); pin with `git clone --branch v1.30.0 --depth 1 https://github.com/CesarRivasP/feature-spec.git`. Restart the session so the skill is picked up. No MCP servers: the skill is markdown, YAML and Python scripts.
 
 The scripts need only `python3` (3.9+) and `git`. They read YAML with the PyYAML installed on the machine when there is one, and otherwise with the copy bundled in `scripts/_vendor/` (PyYAML 6.0.3, pure Python, MIT) — nothing to `pip install`. Installing PyYAML yourself (`python3 -m pip install --user pyyaml`) only adds its C loader, which makes `audit` faster on large sets.
 
@@ -94,8 +94,9 @@ Every command the skill emits — into evidence, into a phase's verification lin
 | `review <slug>` | if this is built literally, what breaks? | rate-limit dead ends, unauthenticated writes, PII, silent fallbacks, stack-specific hazards |
 | `implement <slug>` | — | writes docs 02, 02e and 03, once the plan is confirmed |
 | `audit <slug>` | do the docs agree with the registry? | contradictions, drift, orphan facts, dangling cross-refs, broken anchors |
-| `verify <slug>` | **is the registry true?** | a root cause that was reasoned, never observed |
-| `ship <slug> --tag <tag>` | is it allowed to say it shipped — and then say it once | the six hand edits and three re-stamps a flip to `shipped` cost; the release URL living in a YAML comment |
+| `sync <slug>` | did a changed fact reach every doc? | replaces changed registry values across in-scope docs (dry run by default, `--apply` writes; never touches `legacy`/`derived` docs or `_log.md`) |
+| `verify <slug>` | **is the registry true?** | a root cause that was reasoned, never observed; records acceptance attempts in bulk (`facts.py add-attempt`) |
+| `ship <slug> --tag <tag>` | is it allowed to say it shipped — and then say it once | the six hand edits and three re-stamps a flip to `shipped` cost; the release URL living in a YAML comment; supports lightweight post-RC tweaks via `tracking.rc_deltas[]` |
 | `handoff <slug>` | who touched this, against which version? | an agent reviewing its stale context instead of the file on disk |
 | `view <slug>` | what does this set actually look like? | a guessed root cause reading exactly like a measured one |
 
@@ -122,6 +123,12 @@ The protocol's checks are good; the problem was that **an agent runs the ones it
 It runs every check a program can run and prints the rest under `REQUIRES A HUMAN PASS`, so a skipped check is visible rather than silent.
 
 It also prints the **correspondence matrix** — each registry datum against each doc, as a count of verbatim citations — from the same code that draws it in `view`. An agent used to build that table by hand, one search per datum per doc; now it reads the empty cells, which are what check 1 has to judge. `--no-matrix` leaves it out on a re-run.
+
+For fast navigation and release gates, `audit.py` also exposes:
+- `--open [--compact]` — only items still demanding action (undispositioned findings, open defects, due risks, unsigned criteria, deferred changes) with the doc spans that cite them.
+- `--index` / `--get KEY [...]` / `--doc-index [--cites KEY ...]` — line-span maps of `_facts.yml` and the docs so a round reads targeted sections instead of whole files.
+- `--write-baseline FILE` / `--baseline FILE` — report and fail only on *new* findings in a set carrying old drift.
+- `--preflight <dir> [<dir> ...] [--require-shipped] [--json]` — concise multi-spec gate before PR merge, release tag or export: exits `1` on any `CONTRADICTION`, any expired `accepted.until:` (even while `implementing`), or any non-`shipped` set when `--require-shipped` is passed.
 
 Four of those checks — 3, 4, 8 and 13 — narrow the search before handing it over: the script prints a short list of **candidates** under the check they belong to. A candidate is not a finding and never appears in `## Findings`: it has no severity yet, and inventing one would make the verdict count things nobody has judged. Read the candidate list instead of re-reading the documents, and decide each one — the exception that legitimises it is usually a note the script cannot read. It never executes `evidence.cmd`: a registry is a data file that travels between repos and agents, and running commands out of one because it says they are safe is what an auditor must not do.
 
@@ -236,7 +243,7 @@ A stack with no layer yet is reported as a **stated blind spot**, never as a cle
 ```
 SKILL.md                              entry point: the router — what each mode does and refuses, the rules that decide most rounds
 references/
-  mode-<name>.md                      one per mode (new, review, implement, audit, verify, sync, handoff, view): the full procedure
+  mode-<name>.md                      one per mode (new, review, implement, audit, verify, ship, sync, handoff, view): the full procedure
   rules.md                            the rules every writing mode is held to
   intake.md                           what to ask before writing anything
   handoff.md                          the append-only _log.md for sets passed between agents
@@ -256,13 +263,16 @@ references/
 agents/
   spec-strong.md · spec-mid.md · spec-cheap.md   read-only tier definitions to copy into .claude/agents/
 scripts/
-  audit.py                            the mechanized checks; shares its registry core with render.py
+  audit.py                            the mechanized checks, navigation indexes (`--open`, `--index`, `--doc-index`, `--get`) and multi-spec `--preflight`; shares its registry core with render.py
+  new.py                              scaffolds a new set (profile walk, siblings, minimal registry, R1 log stub, doc 01 headings)
+  sync.py                             propagates changed registry values into in-scope docs (dry run by default, `--apply` writes)
+  facts.py                            add-attempt: appends one or many acceptance attempts atomically as text, comments and flow style intact
+  ship.py                             the flip to `shipped`: gates first, then the six edits and the log lines, once
+  rotate.py                           executes `_log.md` rotation planned by `audit.py --rotate-plan`, verifying byte-for-byte reassembly
   render.py                           the renderer: spec set -> one self-contained view.html
   triage.py                           optional: ranks audit.py's candidates so the real ones read first
-  ship.py                             the flip to `shipped`: gates first, then the six edits and the log lines, once
-  facts.py                            add-attempt: appends one acceptance attempt as text, comments and flow style intact
 tests/                                one fixture per check, each reproducing the failure it exists for
-                                      test_audit.py · test_render.py · test_triage.py · test_ship.py · test_facts.py
+                                      test_audit.py · test_facts.py · test_new.py · test_perf.py · test_render.py · test_rotate.py · test_ship.py · test_sync.py · test_triage.py
 templates/                            _facts.yml.tpl, _log.md.tpl + one .tpl per doc
 profiles/                             _profile.yml.tpl + starters per stack
 ```
