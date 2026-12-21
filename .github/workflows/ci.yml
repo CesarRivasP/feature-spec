@@ -23,7 +23,7 @@ jobs:
       - run: python -m pip install pyyaml
       - name: test suites
         run: |
-          for t in audit ship facts triage render sync new rotate; do
+          for t in audit ship facts triage gap_prescan render sync new rotate; do
             python tests/test_$t.py
           done
 
@@ -45,7 +45,7 @@ jobs:
       - name: test suites with no PyYAML installed
         run: |
           python -c "import yaml" 2>/dev/null && { echo "PyYAML is installed; this job needs it absent"; exit 1; } || true
-          for t in audit ship facts triage render sync new rotate; do
+          for t in audit ship facts triage gap_prescan render sync new rotate; do
             python tests/test_$t.py
           done
 
